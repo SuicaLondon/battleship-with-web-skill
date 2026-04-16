@@ -10,8 +10,9 @@ const SHIPS = [
 ] as const
 
 export type ToolType = 'single' | 'radar' | 'crossBomb'
+export type PlacementOrientation = 'horizontal' | 'vertical'
 type Turn = 'player' | 'ai'
-type Phase = 'playing' | 'player_won' | 'ai_won'
+type Phase = 'placing' | 'playing' | 'player_won' | 'ai_won'
 
 type Coord = { x: number; y: number }
 
@@ -59,6 +60,8 @@ interface GameState {
   aiItems: {
     crossBomb: number
   }
+  placementOrientation: PlacementOrientation
+  nextShipToPlaceIndex: number
   radarPings: RadarPing[]
   logs: string[]
   aiBrain: AiBrain
@@ -71,6 +74,9 @@ interface GameState {
   } | null
   effectCounter: number
   startNewGame: () => void
+  setPlacementOrientation: (orientation: PlacementOrientation) => void
+  placeNextShipAt: (x: number, y: number) => void
+  autoPlacePlayerShips: () => void
   selectTool: (tool: ToolType) => void
   playerActionAt: (x: number, y: number) => void
   toggleEnemyMarkAt: (x: number, y: number) => void
@@ -97,58 +103,97 @@ const cloneBoard = (board: Board): Board => ({
 
 const randomInt = (max: number) => Math.floor(Math.random() * max)
 
-const hasNearbyShip = (board: Board, x: number, y: number) => {
-  for (let dy = -1; dy <= 1; dy += 1) {
-    for (let dx = -1; dx <= 1; dx += 1) {
-      const nx = x + dx
-      const ny = y + dy
-      if (!isInside(nx, ny)) {
-        continue
-      }
-      if (board.cells[ny][nx].shipId !== null) {
-        return true
+const getPlacementCells = (
+  startX: number,
+  startY: number,
+  length: number,
+  orientation: PlacementOrientation,
+) =>
+  Array.from({ length }, (_, i) => ({
+    x: orientation === 'horizontal' ? startX + i : startX,
+    y: orientation === 'horizontal' ? startY : startY + i,
+  }))
+
+const canPlaceShipCells = (board: Board, cells: Coord[]) => {
+  const currentCells = new Set(cells.map((cell) => `${cell.x},${cell.y}`))
+
+  return cells.every((cell) => {
+    if (!isInside(cell.x, cell.y)) {
+      return false
+    }
+
+    if (board.cells[cell.y][cell.x].shipId !== null) {
+      return false
+    }
+
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const nx = cell.x + dx
+        const ny = cell.y + dy
+        if (!isInside(nx, ny)) {
+          continue
+        }
+
+        const neighborOccupied = board.cells[ny][nx].shipId !== null
+        if (!neighborOccupied) {
+          continue
+        }
+
+        const isCurrentShipCell = currentCells.has(`${nx},${ny}`)
+        if (!isCurrentShipCell) {
+          return false
+        }
       }
     }
-  }
-  return false
+
+    return true
+  })
+}
+
+const placeShipOnBoard = (
+  board: Board,
+  shipName: string,
+  shipLength: number,
+  cells: Coord[],
+): Board => {
+  const nextBoard = cloneBoard(board)
+  const shipId = nextBoard.ships.length
+
+  cells.forEach((cell) => {
+    nextBoard.cells[cell.y][cell.x].shipId = shipId
+  })
+
+  nextBoard.ships.push({
+    id: shipId,
+    name: shipName,
+    length: shipLength,
+    cells,
+    hits: 0,
+    sunk: false,
+  })
+
+  return nextBoard
 }
 
 const placeShipsRandomly = (): Board => {
-  const board = createEmptyBoard()
+  let board = createEmptyBoard()
 
-  SHIPS.forEach((shipData, shipIndex) => {
+  SHIPS.forEach((shipData) => {
     let placed = false
 
     while (!placed) {
       const horizontal = Math.random() > 0.5
+      const orientation: PlacementOrientation = horizontal ? 'horizontal' : 'vertical'
       const startX = randomInt(BOARD_SIZE)
       const startY = randomInt(BOARD_SIZE)
 
-      const cells: Coord[] = Array.from({ length: shipData.length }, (_, i) => ({
-        x: horizontal ? startX + i : startX,
-        y: horizontal ? startY : startY + i,
-      }))
+      const cells = getPlacementCells(startX, startY, shipData.length, orientation)
 
-      if (
-        cells.some((cell) => !isInside(cell.x, cell.y)) ||
-        cells.some((cell) => hasNearbyShip(board, cell.x, cell.y))
-      ) {
+      if (!canPlaceShipCells(board, cells)) {
         continue
       }
 
-      cells.forEach((cell) => {
-        board.cells[cell.y][cell.x].shipId = shipIndex
-      })
-
-      board.ships.push({
-        id: shipIndex,
-        name: shipData.name,
-        length: shipData.length,
-        cells,
-        hits: 0,
-        sunk: false,
-      })
-
+      board = placeShipOnBoard(board, shipData.name, shipData.length, cells)
       placed = true
     }
   })
@@ -349,9 +394,9 @@ const markAiTargetsFromHits = (brain: AiBrain, board: Board, hitCoords: Coord[])
 
 const createInitialState = () => ({
   boardSize: BOARD_SIZE,
-  playerBoard: placeShipsRandomly(),
+  playerBoard: createEmptyBoard(),
   enemyBoard: placeShipsRandomly(),
-  phase: 'playing' as Phase,
+  phase: 'placing' as Phase,
   turn: 'player' as Turn,
   selectedTool: 'single' as ToolType,
   playerItems: {
@@ -361,8 +406,10 @@ const createInitialState = () => ({
   aiItems: {
     crossBomb: 1,
   },
+  placementOrientation: 'horizontal' as PlacementOrientation,
+  nextShipToPlaceIndex: 0,
   radarPings: [] as RadarPing[],
-  logs: ['Battle started: your turn first.'],
+  logs: ['Place your fleet. Start with Carrier (5).'],
   aiBrain: {
     targetQueue: [] as Coord[],
   },
@@ -375,6 +422,84 @@ export const useGameStore = create<GameState>((set, get) => ({
 
   startNewGame: () => {
     set(() => ({ ...createInitialState() }))
+  },
+
+  setPlacementOrientation: (orientation) => {
+    set((state) => {
+      if (state.phase !== 'placing') {
+        return state
+      }
+      return { ...state, placementOrientation: orientation }
+    })
+  },
+
+  placeNextShipAt: (x, y) => {
+    set((state) => {
+      if (state.phase !== 'placing') {
+        return state
+      }
+
+      const shipData = SHIPS[state.nextShipToPlaceIndex]
+      if (!shipData) {
+        return state
+      }
+
+      const placementCells = getPlacementCells(
+        x,
+        y,
+        shipData.length,
+        state.placementOrientation,
+      )
+
+      if (!canPlaceShipCells(state.playerBoard, placementCells)) {
+        return {
+          ...state,
+          logs: appendLog(
+            state.logs,
+            `Cannot place ${shipData.name} there. Keep one-cell spacing from other ships.`,
+          ),
+        }
+      }
+
+      const nextBoard = placeShipOnBoard(
+        state.playerBoard,
+        shipData.name,
+        shipData.length,
+        placementCells,
+      )
+
+      const nextIndex = state.nextShipToPlaceIndex + 1
+      const allPlaced = nextIndex >= SHIPS.length
+
+      return {
+        ...state,
+        playerBoard: nextBoard,
+        nextShipToPlaceIndex: nextIndex,
+        phase: allPlaced ? 'playing' : 'placing',
+        logs: appendLog(
+          state.logs,
+          allPlaced
+            ? 'Fleet ready. Battle starts now.'
+            : `Placed ${shipData.name}. Next: ${SHIPS[nextIndex].name} (${SHIPS[nextIndex].length}).`,
+        ),
+      }
+    })
+  },
+
+  autoPlacePlayerShips: () => {
+    set((state) => {
+      if (state.phase !== 'placing') {
+        return state
+      }
+
+      return {
+        ...state,
+        playerBoard: placeShipsRandomly(),
+        nextShipToPlaceIndex: SHIPS.length,
+        phase: 'playing',
+        logs: appendLog(state.logs, 'Fleet auto-deployed. Battle starts now.'),
+      }
+    })
   },
 
   selectTool: (tool) => {
@@ -604,6 +729,10 @@ export const useGameStore = create<GameState>((set, get) => ({
 
 export const webSkillGameActions = {
   startNewGame: () => useGameStore.getState().startNewGame(),
+  setPlacementOrientation: (orientation: PlacementOrientation) =>
+    useGameStore.getState().setPlacementOrientation(orientation),
+  placeNextShipAt: (x: number, y: number) => useGameStore.getState().placeNextShipAt(x, y),
+  autoPlacePlayerShips: () => useGameStore.getState().autoPlacePlayerShips(),
   selectTool: (tool: ToolType) => useGameStore.getState().selectTool(tool),
   playerActionAt: (x: number, y: number) => useGameStore.getState().playerActionAt(x, y),
   toggleEnemyMarkAt: (x: number, y: number) => useGameStore.getState().toggleEnemyMarkAt(x, y),
